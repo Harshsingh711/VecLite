@@ -36,7 +36,7 @@ class VecLite(Engine):
 
     def describe(self):
         d = super().describe()
-        d.update(quant=self.quant, rerank=4 if self.quant != "none" else None,
+        d.update(quant=self.quant, rerank={"sq8": 4, "pq": 16}.get(self.quant),
                  pq_m=self.dim // 4 if self.quant == "pq" else None, train_size=10000 if self.quant != "none" else None,
                  sqlite_cache_mb=self.sqlite_cache_mb, extension=EXT, query_txn=self.txn)
         return d

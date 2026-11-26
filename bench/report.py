@@ -31,7 +31,7 @@ STYLE = {
     "veclite-none": ("#2a78d6", "o", "-", "VecLite HNSW (float32)"),
     "veclite-none-autocommit": ("#2a78d6", "o", "--", "VecLite HNSW, autocommit per query"),
     "veclite-sq8": ("#1baf7a", "s", "-", "VecLite HNSW + SQ8 (rerank 4)"),
-    "veclite-pq": ("#6250d6", "D", "-", "VecLite HNSW + PQ (rerank 4)"),
+    "veclite-pq": ("#6250d6", "D", "-", "VecLite HNSW + PQ (rerank 16)"),
     "sqlite-vec": ("#e34948", "*", "", "sqlite-vec vec0 (exact)"),
     "sqlite-vec-autocommit": ("#e34948", "X", "", "sqlite-vec, autocommit per query"),
     "hnswlib": ("#eb6834", "^", "-", "hnswlib (in-memory)"),
@@ -235,29 +235,31 @@ METHODOLOGY = """\
   from the shadow tables lazily on the first query, so this is its cold-start cost.
 """
 
-FINDINGS = """\
-## VecLite observations (from the 100k subset validation, 2026-11-25)
+FINDINGS = """## VecLite observations (1M runs, 2026-11-26)
 
-Each has a repro in `bench/repro/`. No C++ was changed.
-
-1. **Filtered queries cost O(rows passing the filter).** `run_knn()` (`src/sqlite/vtab.cpp`) rebuilds the
-   allow-list on every query (`SELECT id FROM <t>_data WHERE ...`, plus one `index.find()` per row) before
-   the graph search. SIFT-100k in a read transaction: unfiltered ef=64 0.10 ms; `tag<50` 4.4-5.5 ms; `tag<10`
-   1.1-1.4 ms; `tag<1` 0.26-0.28 ms, roughly independent of ef (about 0.1 us per passing row). Expect about
-   50-100 ms/query at 1M rows and 50% selectivity, where hnswlib/faiss filter per visited node.
-   Repro: `bench/repro/filtered_allowlist_cost.py`.
-2. **PQ with the default `rerank=4` hits a recall ceiling, and builds slower.** Only k*4 PQ-ranked candidates
-   are re-scored, so on GloVe-100k recall@10 (strict ids) is 0.869 at ef=512 vs 0.979 for float32, and
-   `rerank=16` gives 0.964. PQ builds about 3x slower than float32 / 4x slower than SQ8 (SIFT-100k: 14.7 s vs
-   4.7 s / 3.6 s; COMMIT dominates, probably codebook training + encoding). Repro:
-   `bench/repro/pq_build_and_plateau.py`.
-3. **Quantized ef floor.** The effective ef is `max(ef, k*rerank)` = 40, so SQ8/PQ sweep points below ef=40
-   are identical. This is by design; worth documenting in `docs/sql-api.md`.
-4. **Cold start.** The first KNN query on a fresh connection loads the graph from the shadow tables: about
-   0.13-0.18 s at 100k ("Open + 1st query" column; hnswlib load_index is 0.24 s). Measure at 1M.
-5. **SQL layer overhead is negligible.** Back to back on SIFT-100k, `bench_core.exe` (C++ core) gave 27.7k /
-   15.8k / 5.4k QPS at ef=10/32/128, and VecLite through Python `sqlite3` gave 30.6k / 16.3k / 5.8k QPS.
-6. **Not VecLite:** autocommit SELECTs cost about 90 µs each on this Windows machine (see above).
+1. **Unfiltered speed matches or beats the in-memory libraries.** SIFT-1M, single thread, through SQL:
+   8,096 / 6,600 / 2,731 QPS at recall 0.90 / 0.95 / 0.99, vs hnswlib 6,354 / 5,136 / 2,113 and faiss
+   HNSWFlat 6,238 / 5,327 / 1,935 (about 1.25x hnswlib). p50 latency at recall 0.96 is 0.15 ms.
+2. **GloVe is hard for every HNSW engine at M=16.** All three top out near recall 0.94 at ef=512
+   (VecLite 0.9428, hnswlib 0.9429, faiss 0.9380), so no engine reaches the 0.95 column. At recall 0.90
+   VecLite gives 1,729 QPS (SQ8: 2,041), hnswlib 1,708, faiss 873.
+3. **SQ8 builds 2.7x faster** (SIFT-1M: 45.9 s vs 122.3 s) and uses 15% less query memory, at the same
+   recall and about 10% lower QPS. It is larger on disk because the float32 vectors stay in the data table
+   (the source of truth) and the 1-byte codes are stored with the graph.
+4. **PQ (rerank 16)** reaches recall 0.9988 on SIFT-1M and 0.9065 on GloVe. It re-scores 160 candidates
+   with float32 vectors read from SQLite, so it is slower per query; use it when memory matters more.
+5. **Filtered search.** With `tag < T` filters, VecLite beats hnswlib and faiss at every selectivity on
+   SIFT-1M (50%: 5,186 vs 4,036 / 3,537 QPS; 10%: 3,016 vs 2,025 / 1,875; 1%: 463 via brute force vs 426,
+   faiss below 0.95). The planner switches to brute force over the allowed rows at 1%.
+6. **vs sqlite-vec.** sqlite-vec is exact and takes about 480 ms per query at 1M; VecLite at recall 0.96 is
+   about 3,200x faster (0.15 ms).
+7. **Cold start.** Opening the database and running the first query takes about 1.8 s at 1M (graph load from
+   the shadow tables), vs 2.4 s for hnswlib `load_index` and 0.26 s for faiss.
+8. **Memory.** Query RSS is higher than hnswlib (1.56 GB vs 0.84 GB on SIFT-1M): it includes the SQLite page
+   cache (set to 1 GiB here) on top of the in-memory graph and vectors.
+9. **SQL layer overhead is negligible** (100k check): `bench_core.exe` (C++ core) gave 27.7k / 15.8k / 5.4k
+   QPS at ef=10/32/128, VecLite through Python `sqlite3` gave 30.6k / 16.3k / 5.8k.
+10. **Not VecLite:** autocommit SELECTs cost about 90 us each on this Windows machine (see above).
 """
 
 FAIRNESS = """\
@@ -273,8 +275,8 @@ FAIRNESS = """\
   `autocommit per query` line shows VecLite as a naive application would see it.
 * **sqlite-vec is exact brute force** (one operating point, recall 1.0). It is the natural "SQLite without an
   ANN index" baseline, not a competing ANN index. The PyPI wheel is used as shipped.
-* **Quantized VecLite** re-scores `k * rerank` (= 40) candidates with exact float32 vectors read from the data
-  table, so its effective ef is `max(ef, 40)`; sweep points with ef < 40 collapse onto ef = 40.
+* **Quantized VecLite** re-scores `k * rerank` candidates (SQ8: 40, PQ: 160) with exact float32 vectors read
+  from the data table, so its effective ef is `max(ef, k * rerank)`; lower sweep points collapse onto it.
   faiss IVF-PQ is wrapped in `IndexRefineFlat(k_factor=4)` to be comparable; its sweep knob is nprobe, not ef.
 * **faiss HNSW / IVF on angular data** use inner product on L2-normalised vectors (equivalent ranking to cosine).
 * **hnswlib runs under a different interpreter** (conda-forge CPython 3.12; no hnswlib wheel for CPython 3.14).

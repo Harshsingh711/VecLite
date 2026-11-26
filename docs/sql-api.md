@@ -29,6 +29,7 @@ CREATE VIRTUAL TABLE docs USING veclite(
   pq_m=96,                       -- PQ sub-spaces (must divide the dimension; default dim/4)
   train_size=10000,              -- vectors collected before training a quantizer
   rerank=4,                      -- quantized search re-scores k*rerank candidates exactly
+                                 --   (default 4 for sq8, 16 for pq)
   threads=0                      -- build threads (0 = all cores)
 );
 ```
@@ -61,9 +62,9 @@ WHERE embedding MATCH :query AND k = 10;
 -- LIMIT works instead of k (ORDER BY distance is free)
 SELECT rowid, distance FROM docs WHERE embedding MATCH :query ORDER BY distance LIMIT 10;
 
--- metadata filters (=, <, <=, >, >=, !=) are applied during the graph search
+-- metadata filters (=, <, <=, >, >=, !=, IN) are applied during the graph search
 SELECT rowid, title FROM docs
-WHERE embedding MATCH :query AND k = 10 AND year >= 2020 AND title != 'draft';
+WHERE embedding MATCH :query AND k = 10 AND year >= 2020 AND title IN ('a', 'b');
 
 -- per-query accuracy/speed tradeoff; ef = 0 means exact brute-force search
 SELECT rowid FROM docs WHERE embedding MATCH :query AND k = 10 AND ef = 200;
@@ -75,6 +76,21 @@ FROM queries q JOIN docs d ON d.embedding MATCH q.vec AND d.k = 5;
 
 `distance` is the euclidean distance for `l2`, `1 - cosine_similarity` for `cosine`,
 and the negative dot product for `ip` (smaller is always closer).
+
+Notes:
+
+- `ef = 0` is exact for every table type. For `sq8`/`pq` it scans the float32 vectors.
+- Quantized tables search at least `k * rerank` candidates, so `ef` values below that
+  behave the same.
+- Filters other than `=, <, <=, >, >=, !=, IN` on metadata columns (`LIKE`, `IS NULL`,
+  `OR`, expressions) are applied by SQLite *after* the search and can return fewer
+  than `k` rows. Use a supported filter or raise `k`.
+- The set of rows matching a filter is cached per predicate and values (16 entries) and
+  invalidated by any write, rollback, or commit from another connection.
+- The first query on a new connection loads the graph into memory (about 0.3 s per
+  100K 384-d vectors from a warm OS cache); later queries take well under 1 ms.
+- `INSERT OR REPLACE`, `INSERT OR IGNORE` and `UPDATE OR REPLACE` behave as they
+  do on ordinary tables.
 
 ## Functions
 

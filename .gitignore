@@ -15,3 +15,4 @@ bench/results/raw/
 python/veclite/*.dll
 python/veclite/*.so
 python/veclite/*.dylib
+bench/logs/
