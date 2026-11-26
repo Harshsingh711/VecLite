@@ -6,6 +6,7 @@
 //   veclite_from_json(text)            -> float32 blob
 //   veclite_to_json(v)                 -> JSON array text
 //   veclite_info(table)                -> JSON object with index statistics
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>

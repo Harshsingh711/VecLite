@@ -1,0 +1,261 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"   # nightly: long fuzzing run (other jobs are skipped)
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Seconds per fuzz target"
+        required: false
+        default: "300"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CTEST_OUTPUT_ON_FAILURE: "1"
+
+jobs:
+  # ------------------------------------------------------------------ release build + tests
+  build-test:
+    if: github.event_name != 'schedule'
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (GCC, AVX2)
+            os: ubuntu-latest
+          - name: macOS (arm64, NEON)
+            os: macos-latest
+          - name: Windows (MSVC)
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        shell: bash
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Kernel in use
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          ./build/sqlite3-veclite :memory: "select veclite_version(), veclite_simd()"
+          uname -m
+
+      - name: Test
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure --timeout 900
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.os }}
+          path: |
+            build/Testing/Temporary/
+            build/crash_stress_db/
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------------------ AddressSanitizer + UBSan
+  asan-ubsan:
+    if: github.event_name != 'schedule'
+    name: Linux ASan + UBSan (clang)
+    runs-on: ubuntu-latest
+    env:
+      CC: clang
+      CXX: clang++
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Allow sanitizer shadow mappings
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Configure
+        run: >
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          "-DVECLITE_SANITIZE=address;undefined" -DVECLITE_BUILD_SHELL=OFF
+      - name: Build
+        run: cmake --build build-asan --parallel 4
+      - name: Test
+        run: ctest --test-dir build-asan --output-on-failure --timeout 1800
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-asan-ubsan
+          path: |
+            build-asan/Testing/Temporary/
+            build-asan/crash_stress_db/
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------------------ ThreadSanitizer (parallel HNSW build)
+  tsan:
+    if: github.event_name != 'schedule'
+    name: Linux TSan (clang)
+    runs-on: ubuntu-latest
+    env:
+      CC: clang
+      CXX: clang++
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1:history_size=4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Allow sanitizer shadow mappings
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Configure
+        run: >
+          cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DVECLITE_SANITIZE=thread -DVECLITE_BUILD_SHELL=OFF
+      - name: Build
+        run: cmake --build build-tsan --parallel 4 --target test_core
+      - name: test_core
+        run: ./build-tsan/test_core 2>&1 | tee build-tsan/test_core.log
+        shell: bash -o pipefail {0}
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-tsan
+          path: build-tsan/test_core.log
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------------------ scalar kernels
+  scalar:
+    if: github.event_name != 'schedule'
+    name: Linux scalar kernels (VECLITE_FORCE_SCALAR=1)
+    runs-on: ubuntu-latest
+    env:
+      VECLITE_FORCE_SCALAR: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVECLITE_BUILD_SHELL=OFF
+      - name: Build
+        run: cmake --build build --parallel 4 --target test_core test_sql
+      - name: test_core (scalar)
+        shell: bash -o pipefail {0}
+        run: ./build/test_core 2>&1 | tee build/test_core.log
+      - name: test_sql (scalar)
+        shell: bash -o pipefail {0}
+        run: ./build/test_sql 2>&1 | tee build/test_sql.log
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-scalar
+          path: build/*.log
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------------------ Python package
+  python:
+    if: github.event_name != 'schedule'
+    name: Python (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the loadable extension
+        shell: bash
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVECLITE_BUILD_TESTS=OFF -DVECLITE_BUILD_SHELL=OFF
+          cmake --build build --config Release --parallel 4 --target veclite
+      - name: Locate the library
+        shell: bash
+        run: |
+          lib=$(find build -maxdepth 2 -type f \( -name 'veclite.so' -o -name 'veclite.dylib' -o -name 'veclite.dll' \) | head -n1)
+          if [ -z "$lib" ]; then echo "veclite library not found"; find build -maxdepth 2 -type f; exit 1; fi
+          lib=$(cd "$(dirname "$lib")" && pwd)/$(basename "$lib")
+          if [ "$RUNNER_OS" = "Windows" ]; then lib=$(cygpath -w "$lib"); fi
+          echo "VECLITE_LIB=$lib" >> "$GITHUB_ENV"
+          echo "VECLITE_LIB=$lib"
+      - name: Install test dependencies
+        run: python -m pip install pytest numpy
+      - name: pytest
+        shell: bash
+        run: |
+          if [ ! -d tests/python ]; then
+            echo "tests/python does not exist; skipping."
+            exit 0
+          fi
+          mkdir -p build/pytest
+          python -m pytest tests/python -q --junitxml=build/pytest/junit.xml 2>&1 | tee build/pytest/pytest.log
+          exit "${PIPESTATUS[0]}"
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-python-${{ matrix.os }}
+          path: build/pytest/
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------------------ libFuzzer
+  fuzz:
+    name: Fuzz (libFuzzer, clang)
+    runs-on: ubuntu-latest
+    env:
+      CC: clang
+      CXX: clang++
+      ASAN_OPTIONS: abort_on_error=1:detect_leaks=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      # Long run on the nightly schedule, short smoke run on pushes / PRs.
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '600' || (github.event_name == 'workflow_dispatch' && inputs.fuzz_seconds || '60') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Allow sanitizer shadow mappings
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Configure
+        run: >
+          cmake -S . -B build-fuzz -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DVECLITE_BUILD_FUZZERS=ON -DVECLITE_FUZZ_ENGINE=libfuzzer -DVECLITE_BUILD_SHELL=OFF
+      - name: Build
+        run: cmake --build build-fuzz --parallel 4 --target fuzz_graph fuzz_vector_parse
+      - name: Run fuzz targets
+        shell: bash
+        run: |
+          set -u
+          mkdir -p fuzz-out
+          status=0
+          for t in vector_parse graph; do
+            mkdir -p "fuzz-out/corpus-$t"
+            echo "::group::fuzz_$t (${FUZZ_SECONDS}s)"
+            ./build-fuzz/fuzz_$t -max_total_time="$FUZZ_SECONDS" -timeout=30 -rss_limit_mb=2560 \
+              -max_len=4096 -print_final_stats=1 -artifact_prefix="fuzz-out/$t-" \
+              "fuzz-out/corpus-$t" "tests/fuzz/corpus/$t" 2>&1 | tee "fuzz-out/$t.log" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+      - name: Upload crashes and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings
+          path: fuzz-out/
+          if-no-files-found: ignore
+      - name: Upload grown corpus
+        if: success() && github.event_name == 'schedule'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-corpus
+          path: |
+            fuzz-out/corpus-*/
+          retention-days: 14

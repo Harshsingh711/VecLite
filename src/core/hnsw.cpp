@@ -573,17 +573,24 @@ void Hnsw::import_node(NodeId id, RowId rid, int level, bool is_deleted, const v
 }
 
 void Hnsw::import_end() {
+  // Everything checked here would otherwise be trusted by the search loops,
+  // so a corrupt graph is rejected (and rebuilt by the caller), never used.
   n_deleted_ = 0;
+  if (n_ == 0 && (entry_ != -1 || max_level_ != -1)) throw Error("veclite: entry point without nodes");
   for (NodeId id = 0; id < n_; ++id) {
+    if (levels_[id] > max_level_) throw Error("veclite: node above the top level");
     for (int l = 0; l <= levels_[id]; ++l) {
       const uint32_t* lk = links(id, l);
-      for (uint32_t j = 0; j < lk[0]; ++j)
-        if (lk[1 + j] >= n_) throw Error("veclite: corrupt graph link target");
+      for (uint32_t j = 0; j < lk[0]; ++j) {
+        const uint32_t t = lk[1 + j];
+        if (t >= n_) throw Error("veclite: corrupt graph link target");
+        if (levels_[t] < l) throw Error("veclite: link to a node below its level");
+      }
     }
     if (flags_[id] & kDeleted) {
       ++n_deleted_;
-    } else {
-      rid_map_[rids_[id]] = id;
+    } else if (!rid_map_.emplace(rids_[id], id).second) {
+      throw Error("veclite: two live graph nodes share a row id");
     }
   }
   if (n_ > 0 && (entry_ < 0 || size_t(entry_) >= n_ || max_level_ != levels_[size_t(entry_)]))

@@ -18,15 +18,104 @@ set(SQLITE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
 
 # ---------------------------------------------------------------- warnings / sanitizers
 if(MSVC)
-  add_compile_options(/W4 /permissive- /utf-8 /wd4100 /wd4996)
+  # /permissive- is C++ only; /W4 is applied to VecLite's own targets, not to
+  # the bundled sqlite3.c / shell.c (which produce thousands of /W4 warnings).
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/permissive-> /utf-8 /wd4100 /wd4996)
+  set(VECLITE_WARN /W4)
 else()
   set(VECLITE_WARN -Wall -Wextra -Wno-unused-parameter)
 endif()
 
+# Fuzzers need sanitizers; default to ASan + UBSan when none were requested
+# (VECLITE_SANITIZE=none builds them without any sanitizer).
+if(VECLITE_SANITIZE STREQUAL "none")
+  set(VECLITE_SANITIZE "")
+elseif(VECLITE_BUILD_FUZZERS AND NOT VECLITE_SANITIZE)
+  if(MSVC)
+    set(VECLITE_SANITIZE address)
+  else()
+    set(VECLITE_SANITIZE "address;undefined")
+  endif()
+  message(STATUS "VecLite fuzzers: defaulting VECLITE_SANITIZE to ${VECLITE_SANITIZE}")
+endif()
+
 if(VECLITE_SANITIZE)
-  string(REPLACE ";" "," _san "${VECLITE_SANITIZE}")
-  add_compile_options(-fsanitize=${_san} -fno-omit-frame-pointer -g)
-  add_link_options(-fsanitize=${_san})
+  if(MSVC)
+    # MSVC only implements AddressSanitizer.
+    if(NOT VECLITE_SANITIZE STREQUAL "address")
+      message(FATAL_ERROR "MSVC supports only VECLITE_SANITIZE=address (got '${VECLITE_SANITIZE}')")
+    endif()
+    add_compile_options(/fsanitize=address /Zi)
+    add_link_options(/INCREMENTAL:NO /DEBUG)
+  else()
+    string(REPLACE ";" "," _san "${VECLITE_SANITIZE}")
+    add_compile_options(-fsanitize=${_san} -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=${_san})
+  endif()
+endif()
+
+# ---------------------------------------------------------------- fuzzing engine
+# VECLITE_FUZZ_ENGINE:
+#   libfuzzer  - clang's -fsanitize=fuzzer (Linux, macOS with LLVM clang), or on
+#                llvm-mingw the libclang_rt.fuzzer archive linked by hand
+#                (the driver rejects -fsanitize=fuzzer for *-windows-gnu)
+#   standalone - tests/fuzz/standalone_main.cpp (any compiler, incl. MSVC/GCC)
+#   auto       - libfuzzer when available, else standalone
+set(VECLITE_FUZZ_ENGINE "auto" CACHE STRING "Fuzzing engine: auto, libfuzzer or standalone")
+set(VECLITE_FUZZ_LINK "")
+if(VECLITE_BUILD_FUZZERS)
+  set(_engine "${VECLITE_FUZZ_ENGINE}")
+  set(_mingw_fuzzer_lib "")
+  if(_engine STREQUAL "auto" OR _engine STREQUAL "libfuzzer")
+    set(_have_lf OFF)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+      include(CheckCXXSourceCompiles)
+      set(CMAKE_REQUIRED_FLAGS "-fsanitize=fuzzer")
+      set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=fuzzer")
+      check_cxx_source_compiles(
+        "#include <cstddef>\n#include <cstdint>\nextern \"C\" int LLVMFuzzerTestOneInput(const uint8_t*, size_t) { return 0; }"
+        VECLITE_HAVE_FSANITIZE_FUZZER)
+      unset(CMAKE_REQUIRED_FLAGS)
+      unset(CMAKE_REQUIRED_LINK_OPTIONS)
+      if(VECLITE_HAVE_FSANITIZE_FUZZER)
+        set(_have_lf ON)
+      elseif(MINGW)
+        execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-resource-dir
+                        OUTPUT_VARIABLE _rdir OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+          set(_farch x86_64)
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+          set(_farch aarch64)
+        else()
+          set(_farch i386)
+        endif()
+        if(_rdir AND EXISTS "${_rdir}/lib/windows/libclang_rt.fuzzer-${_farch}.a")
+          set(_mingw_fuzzer_lib "${_rdir}/lib/windows/libclang_rt.fuzzer-${_farch}.a")
+          set(_have_lf ON)
+        endif()
+      endif()
+    endif()
+    if(_have_lf)
+      set(_engine libfuzzer)
+    elseif(_engine STREQUAL "libfuzzer")
+      message(FATAL_ERROR "VECLITE_FUZZ_ENGINE=libfuzzer, but libFuzzer is not available with this compiler")
+    else()
+      set(_engine standalone)
+    endif()
+  endif()
+  set(VECLITE_FUZZ_ENGINE_RESOLVED "${_engine}")
+  message(STATUS "VecLite fuzzing engine: ${_engine} ${_mingw_fuzzer_lib}")
+  if(_engine STREQUAL "libfuzzer")
+    # Coverage instrumentation for every object (library + SQLite), so the
+    # fuzzer is guided by the code under test.
+    if(_mingw_fuzzer_lib)
+      add_compile_options(-fsanitize-coverage=inline-8bit-counters,pc-table,trace-cmp)
+      set(VECLITE_FUZZ_LINK "${_mingw_fuzzer_lib}")
+    else()
+      add_compile_options(-fsanitize=fuzzer-no-link)
+      set(VECLITE_FUZZ_LINK "-fsanitize=fuzzer")
+    endif()
+  endif()
 endif()
 
 # ---------------------------------------------------------------- architecture
@@ -136,20 +225,57 @@ if(VECLITE_BUILD_TESTS)
   target_compile_options(test_sql PRIVATE ${VECLITE_WARN})
   add_test(NAME sql COMMAND test_sql)
 
+  # Bugs found by fuzzing / stress testing stay fixed: each repro must run
+  # through the shell without crashing.
+  if(VECLITE_BUILD_SHELL)
+    file(GLOB _regressions ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/regressions/*.sql)
+    foreach(_r ${_regressions})
+      get_filename_component(_n ${_r} NAME_WE)
+      add_test(NAME regression_${_n}
+               COMMAND ${CMAKE_COMMAND} -DSHELL=$<TARGET_FILE:sqlite3_veclite> -DSCRIPT=${_r}
+                       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/run_sql_regression.cmake)
+      set_tests_properties(regression_${_n} PROPERTIES LABELS regression)
+    endforeach()
+  endif()
+
   add_executable(bench_core bench/bench_core.cpp)
   target_link_libraries(bench_core PRIVATE veclite_core)
+
+  # Crash-consistency stress test: kills child writers mid-transaction and
+  # verifies the database after every crash (see tests/stress/crash_stress.cpp).
+  add_executable(crash_stress tests/stress/crash_stress.cpp)
+  target_link_libraries(crash_stress PRIVATE veclite_static)
+  target_compile_options(crash_stress PRIVATE ${VECLITE_WARN})
+  add_test(NAME crash_stress COMMAND crash_stress --seconds 20 --dir ${CMAKE_CURRENT_BINARY_DIR}/crash_stress_db)
+  set_tests_properties(crash_stress PROPERTIES LABELS stress TIMEOUT 600)
+
   if(MINGW)
     target_link_options(test_core PRIVATE -static)
     target_link_options(test_sql PRIVATE -static)
     target_link_options(bench_core PRIVATE -static)
+    target_link_options(crash_stress PRIVATE -static)
   endif()
 endif()
 
 if(VECLITE_BUILD_FUZZERS)
+  # fuzz_graph / fuzz_vector_parse; with the standalone engine the targets are
+  # linked with tests/fuzz/standalone_main.cpp. Seed corpora: tests/fuzz/corpus/<target>.
   foreach(f fuzz_graph fuzz_vector_parse)
-    add_executable(${f} tests/fuzz/${f}.cpp)
-    target_link_libraries(${f} PRIVATE veclite_static)
-    target_compile_options(${f} PRIVATE -fsanitize=fuzzer,address,undefined)
-    target_link_options(${f} PRIVATE -fsanitize=fuzzer,address,undefined)
+    if(VECLITE_FUZZ_ENGINE_RESOLVED STREQUAL "libfuzzer")
+      add_executable(${f} tests/fuzz/${f}.cpp)
+      target_link_libraries(${f} PRIVATE veclite_static ${VECLITE_FUZZ_LINK})
+    else()
+      add_executable(${f} tests/fuzz/${f}.cpp tests/fuzz/standalone_main.cpp)
+      target_link_libraries(${f} PRIVATE veclite_static)
+    endif()
+    if(MINGW)
+      target_link_options(${f} PRIVATE -static)
+    endif()
+    string(REPLACE "fuzz_" "" _corpus ${f})
+    if(VECLITE_BUILD_TESTS)
+      # Replays the seed corpus only (-runs=0 works for both engines).
+      add_test(NAME ${f}_corpus COMMAND ${f} -runs=0 ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus/${_corpus})
+      set_tests_properties(${f}_corpus PROPERTIES LABELS fuzz)
+    endif()
   endforeach()
 endif()

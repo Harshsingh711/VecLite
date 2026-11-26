@@ -61,15 +61,18 @@ void SQ8::train(const float* x, size_t n, size_t dim) {
   }
   scale_.resize(dim);
   for (size_t j = 0; j < dim; ++j) {
-    const float range = vmax[j] - vmin_[j];
-    scale_[j] = range > 0 ? range / 255.0f : 1.0f;
+    // In double: max - min of extreme floats (+-3e38) overflows float.
+    const double range = double(vmax[j]) - double(vmin_[j]);
+    const double s = range / 255.0;
+    scale_[j] = (std::isfinite(s) && s >= 1e-30) ? float(s) : 1.0f;
   }
 }
 
 void SQ8::encode(const float* x, uint8_t* code) const {
   for (size_t j = 0; j < dim_; ++j) {
-    const float v = std::round((x[j] - vmin_[j]) / scale_[j]);
-    code[j] = uint8_t(std::clamp(v, 0.0f, 255.0f));
+    const double v = std::round((double(x[j]) - double(vmin_[j])) / double(scale_[j]));
+    // NaN fails both comparisons and maps to 0; casting NaN would be UB.
+    code[j] = v >= 255.0 ? 255 : (v > 0.0 ? uint8_t(v) : 0);
   }
 }
 
@@ -92,6 +95,9 @@ void SQ8::deserialize(const void* data, size_t n) {
   dim_ = r.u32();
   r.floats(vmin_, dim_);
   r.floats(scale_, dim_);
+  for (size_t j = 0; j < dim_; ++j)
+    if (!std::isfinite(vmin_[j]) || !std::isfinite(scale_[j]) || scale_[j] <= 0)
+      throw Error("veclite: corrupt SQ8 parameters");
 }
 
 // ---------------------------------------------------------------- k-means
@@ -245,6 +251,8 @@ void PQ::deserialize(const void* data, size_t n) {
   if (m_ == 0 || dim_ % m_ != 0) throw Error("veclite: bad PQ blob");
   dsub_ = dim_ / m_;
   r.floats(centroids_, m_ * kSub * dsub_);
+  for (float f : centroids_)
+    if (!std::isfinite(f)) throw Error("veclite: corrupt PQ codebook");
 }
 
 }  // namespace veclite

@@ -425,6 +425,8 @@ void load_floats(const VTab* vt, const void* blob, int nbytes, std::vector<float
     throw SqlError(SQLITE_CORRUPT, "veclite: stored vector has the wrong size");
   out.resize(vt->opt.dim);
   std::memcpy(out.data(), blob, size_t(nbytes));
+  for (float f : out)
+    if (!std::isfinite(f)) throw SqlError(SQLITE_CORRUPT, "veclite: stored vector is not finite");
   if (vt->opt.metric == Metric::Cosine) normalize(out.data(), out.size());
 }
 
@@ -469,13 +471,27 @@ void load(VTab* vt) {
   auto idx = new_index(vt->opt);
   bool ok = true;
   try {
+    // Never trust node_count for allocation: it must match the graph rows.
+    {
+      Stmt c;
+      check(vt, c.prepare(vt->db, "SELECT count(*) FROM " + vt->shadow("graph")), "count graph");
+      sqlite3_step(c.get());
+      const int64_t rows = sqlite3_column_int64(c.get(), 0);
+      if (count < 0 || count != rows || count > int64_t(UINT32_MAX) || entry < -1 || entry >= count ||
+          maxlevel < -1 || maxlevel > 30 || (count == 0) != (entry < 0))
+        throw veclite::Error("veclite: graph metadata does not match the graph");
+    }
     if (!qblob.empty()) idx->store().load_quantizer(qblob.data(), qblob.size());
     idx->import_begin(size_t(count), entry, int(maxlevel));
     Stmt s;
+    // Live nodes take their vector from _data (unless stored as codes) and
+    // must have a row there; d.id IS NULL flags a live node without one.
     check(vt,
-          s.prepare(vt->db, "SELECT g.node, g.rid, g.level, g.flags, g.links, coalesce(g.vec, d.vec) FROM " +
+          s.prepare(vt->db, "SELECT g.node, g.rid, g.level, g.flags, g.links, "
+                            "CASE WHEN g.flags = 0 THEN coalesce(g.vec, d.vec) ELSE g.vec END, "
+                            "g.flags = 0 AND d.id IS NULL FROM " +
                                 vt->shadow("graph") + " g LEFT JOIN " + vt->shadow("data") +
-                                " d ON d.id = g.rid AND g.flags = 0 ORDER BY g.node"),
+                                " d ON d.id = g.rid ORDER BY g.node"),
           "read graph");
     const bool quantized = idx->store().quantized();
     std::vector<float> tmp;
@@ -488,8 +504,8 @@ void load(VTab* vt) {
         break;
       }
       ++seen;
-      if (sqlite3_column_type(s.get(), 5) == SQLITE_NULL) {
-        ok = false;  // live node whose row disappeared
+      if (sqlite3_column_type(s.get(), 5) == SQLITE_NULL || sqlite3_column_int(s.get(), 6) != 0) {
+        ok = false;  // live node whose row disappeared, or a vector is missing
         break;
       }
       const void* vec = sqlite3_column_blob(s.get(), 5);
@@ -529,6 +545,9 @@ void load(VTab* vt) {
     }
   } catch (const veclite::Error&) {
     ok = false;  // corrupt graph: rebuild from the data, which is the source of truth
+  } catch (const SqlError& e) {
+    if (e.rc != SQLITE_CORRUPT) throw;  // e.g. SQLITE_BUSY: report it, don't rebuild
+    ok = false;
   }
   vt->gen = gen;
   if (ok) {
@@ -854,8 +873,8 @@ int xBestIndex(sqlite3_vtab* p, sqlite3_index_info* info) {
     for (const auto& f : filters) {
       const int col = info->aConstraint[f.first].iColumn;
       const int meta = vt->opt.user_to_meta[size_t(col)];
-      char buf[8];
-      std::snprintf(buf, sizeof(buf), "F%03d%c", meta, f.second);
+      char buf[24];
+      std::snprintf(buf, sizeof(buf), "F%d%c", meta, f.second);  // op letters are never digits
       use(f.first, false);  // SQLite re-checks; results already satisfy it
       idx += buf;
     }
@@ -940,8 +959,10 @@ void run_knn(Cursor* c, const char* idx, int argc, sqlite3_value** argv) {
       case 'O': offset = std::max<int64_t>(0, sqlite3_value_int64(v)); break;
       case 'E': ef = sqlite3_value_int64(v); break;
       case 'F': {
-        const int meta = (s[0] - '0') * 100 + (s[1] - '0') * 10 + (s[2] - '0');
-        Filter f{meta, s[3], {}, {}};
+        int meta = 0;
+        while (*s >= '0' && *s <= '9') meta = meta * 10 + (*s++ - '0');
+        if (!*s || meta >= int(vt->opt.meta.size())) throw SqlError(SQLITE_INTERNAL, "veclite: bad plan");
+        Filter f{meta, *s, {}, {}};
         if (f.op == 'I') {
           sqlite3_value* x = nullptr;
           for (int rc = sqlite3_vtab_in_first(v, &x); rc == SQLITE_OK && x; rc = sqlite3_vtab_in_next(v, &x)) {
@@ -954,7 +975,7 @@ void run_knn(Cursor* c, const char* idx, int argc, sqlite3_value** argv) {
           f.vals.push_back(v);
         }
         filters.push_back(std::move(f));
-        s += 4;
+        ++s;  // op letter
         break;
       }
     }
@@ -1031,10 +1052,39 @@ void run_knn(Cursor* c, const char* idx, int argc, sqlite3_value** argv) {
   const bool exact = ef == 0;
   const bool brute = exact || live <= 2048 || double(allowed) <= graph_cost;
 
+  c->rows.clear();
+  if (exact && quantized) {
+    // ef = 0 promises exact results: scan the float32 vectors, not the codes.
+    Stmt scan;
+    check(vt, scan.prepare(vt->db, "SELECT id, vec FROM " + vt->shadow("data")), "exact scan");
+    std::vector<float> tmp;
+    std::vector<std::pair<float, RowId>> top;  // max-heap on distance
+    int rc;
+    while ((rc = sqlite3_step(scan.get())) == SQLITE_ROW) {
+      const RowId r = sqlite3_column_int64(scan.get(), 0);
+      if (allow) {
+        NodeId node;
+        if (!index.find(r, node) || !allow->test(node)) continue;
+      }
+      load_floats(vt, sqlite3_column_blob(scan.get(), 1), sqlite3_column_bytes(scan.get(), 1), tmp);
+      const float d = index.store().exact(q.data(), tmp.data());
+      if (top.size() < size_t(k)) {
+        top.emplace_back(d, r);
+        std::push_heap(top.begin(), top.end());
+      } else if (d < top.front().first) {
+        std::pop_heap(top.begin(), top.end());
+        top.back() = {d, r};
+        std::push_heap(top.begin(), top.end());
+      }
+    }
+    check(vt, rc, "exact scan");
+    std::sort_heap(top.begin(), top.end());
+    for (const auto& t : top) c->rows.emplace_back(t.second, user_distance(vt->opt.metric, t.first));
+    return;
+  }
+
   std::vector<Hit> hits = brute ? index.brute(q.data(), want, allow.get())
                                 : index.search(q.data(), want, std::max<size_t>(size_t(ef), want), allow.get());
-
-  c->rows.clear();
   if (quantized) {
     // Re-rank compressed-distance candidates with exact float32 vectors.
     prepare(vt, vt->st_get_vec, "SELECT vec FROM " + vt->shadow("data") + " WHERE id = ?");
@@ -1174,8 +1224,8 @@ void run_command(VTab* vt, sqlite3_value* cmd) {
   const std::string c = s ? lower(trim(s)) : "";
   if (c == "rebuild") {
     // Recreate the graph from the data table (also retrains quantizers).
-    vt->pending.clear();
-    vt->applied = 0;
+    // Keep earlier pending ids: a later ROLLBACK TO a savepoint taken before
+    // this rebuild reloads the committed graph and must replay them.
     build_from_data(vt);
     vt->gen = read_gen(vt);
     ++vt->apply_epoch;
