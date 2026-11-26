@@ -152,6 +152,9 @@ std::string to_json(const float* x, size_t n) {
   for (size_t i = 0; i < n; ++i) {
     if (i) s += ',';
     std::snprintf(buf, sizeof(buf), "%.9g", double(x[i]));
+    // Some C locales print a decimal comma; JSON needs a dot.
+    for (char* p = buf; *p; ++p)
+      if (*p == ',') *p = '.';
     s += buf;
   }
   s += ']';

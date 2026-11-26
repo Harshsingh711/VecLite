@@ -104,10 +104,8 @@ class Hnsw {
   void grow(size_t n);
   int random_level();
   void insert(NodeId cur, const float* vec);
-  float dist(const QueryCtx& q, NodeId id) const {
-    ndist_.fetch_add(1, std::memory_order_relaxed);
-    return store_.dist(q, id);
-  }
+  float dist(const QueryCtx& q, NodeId id) const { return store_.dist(q, id); }
+  void count(uint64_t n) const { ndist_.fetch_add(n, std::memory_order_relaxed); }
   NodeId greedy(const QueryCtx& q, NodeId ep, float& d, int from, int to, bool locked) const;
   template <bool kLocked, class Accept>
   void search_layer(const QueryCtx& q, NodeId ep, size_t ef, int level, Accept accept,

@@ -336,6 +336,25 @@ TEST(pq_quantization_and_reload) {
   std::remove(path.c_str());
 }
 
+// Regression: a bulk insert used to build the graph twice (once by a
+// "repair" rebuild, then again from the pending list), leaving tombstones.
+TEST(bulk_insert_builds_graph_once) {
+  Db db;
+  db.exec("CREATE VIRTUAL TABLE v USING veclite(embedding float[2], note text)");
+  db.exec(
+      "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 3000) "
+      "INSERT INTO v(rowid, embedding, note) SELECT i, '[' || i || ',' || (i%7) || ']', "
+      "CASE WHEN i % 2 THEN 'odd' ELSE 'even' END FROM c");
+  CHECK(db.scalar("SELECT json_extract(veclite_info('v'), '$.node_count')") == "3000");
+  CHECK(db.scalar("SELECT json_extract(veclite_info('v'), '$.deleted')") == "0");
+  db.exec("DELETE FROM v WHERE note = 'odd'");  // scan-based delete while iterating
+  CHECK(db.scalar("SELECT count(*) FROM v") == "1500");
+  CHECK(db.scalar("SELECT json_extract(veclite_info('v'), '$.deleted')") == "1500");
+  db.exec("UPDATE v SET embedding = '[0,0]' WHERE note = 'even' AND rowid <= 100");
+  CHECK(db.scalar("SELECT count(*) FROM (SELECT rowid FROM v WHERE embedding MATCH '[0,0]' AND k = 60 "
+                  "AND distance < 0.001)") == "50");
+}
+
 TEST(rebuild_command) {
   Db db;
   db.exec("CREATE VIRTUAL TABLE v USING veclite(embedding float[4])");

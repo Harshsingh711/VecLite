@@ -298,6 +298,7 @@ NodeId Hnsw::greedy(const QueryCtx& q, NodeId ep, float& d, int from, int to,
           changed = true;
         }
       }
+      count(cnt);
     }
   }
   return cur;
@@ -321,6 +322,7 @@ void Hnsw::search_layer(const QueryCtx& q, NodeId ep, size_t ef, int level, Acce
 
   const size_t cap = level == 0 ? M0_ : M_;
   std::vector<uint32_t> buf(cap);
+  uint64_t ndist = 1;
   while (!cand.empty()) {
     const Pair c = cand.top();
     if (c.first > lower && top.size() >= ef) break;
@@ -337,11 +339,16 @@ void Hnsw::search_layer(const QueryCtx& q, NodeId ep, size_t ef, int level, Acce
       cnt = l[0];
       std::memcpy(buf.data(), l + 1, cnt * sizeof(uint32_t));
     }
-    for (size_t i = 0; i < cnt; ++i) store_.prefetch(buf[i]);
+    // Drop visited neighbors first, then prefetch only the vectors we will read.
+    size_t m = 0;
+    for (size_t i = 0; i < cnt; ++i)
+      if (!vl->visit(buf[i])) buf[m++] = buf[i];
+    for (size_t i = 0; i < m; ++i) store_.prefetch(buf[i]);
+    ndist += m;
 
-    for (size_t i = 0; i < cnt; ++i) {
+    for (size_t i = 0; i < m; ++i) {
       const NodeId nb = buf[i];
-      if (vl->visit(nb)) continue;
+      if (i + 1 < m) store_.prefetch(buf[i + 1]);
       const float dn = dist(q, nb);
       if (top.size() < ef || dn < lower) {
         cand.emplace(dn, nb);
@@ -354,6 +361,7 @@ void Hnsw::search_layer(const QueryCtx& q, NodeId ep, size_t ef, int level, Acce
     }
   }
   visited_->put(std::move(vl));
+  count(ndist);
 
   out.resize(top.size());
   for (size_t i = top.size(); i-- > 0;) {

@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.png binary
+*.hdf5 binary
+*.db binary
+third_party/** linguist-vendored

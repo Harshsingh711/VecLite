@@ -288,6 +288,7 @@ struct VTab : sqlite3_vtab {
   std::vector<RowId> pending;  // row ids touched in the current transaction
   size_t applied = 0;          // pending[0, applied) are reflected in `index`
   uint64_t apply_epoch = 0;    // increments each time pending ops are applied
+  uint64_t txn_epoch = 0;      // apply_epoch when the current write transaction began
   struct Mark {
     size_t pending;
     uint64_t epoch;
@@ -507,21 +508,39 @@ void load(VTab* vt) {
     if (ok && seen != count) ok = false;
     if (ok) idx->import_end();
     if (ok) {
+      // The graph reflects the last commit; the data table also holds this
+      // transaction's pending changes. Compare the two outside the pending
+      // row ids: anything else that disagrees means the graph is stale.
+      std::vector<RowId> p(vt->pending.begin(), vt->pending.end());
+      std::sort(p.begin(), p.end());
+      p.erase(std::unique(p.begin(), p.end()), p.end());
+      int64_t graph_in = 0, data_in = 0;
+      Stmt look;
+      check(vt, look.prepare(vt->db, "SELECT 1 FROM " + vt->shadow("data") + " WHERE id = ?"), "lookup");
+      for (RowId r : p) {
+        graph_in += idx->contains(r) ? 1 : 0;
+        sqlite3_bind_int64(look.get(), 1, r);
+        data_in += sqlite3_step(look.get()) == SQLITE_ROW ? 1 : 0;
+        sqlite3_reset(look.get());
+      }
       Stmt c;
       check(vt, c.prepare(vt->db, "SELECT count(*) FROM " + vt->shadow("data")), "count");
       sqlite3_step(c.get());
-      ok = sqlite3_column_int64(c.get(), 0) == int64_t(idx->live_count());
+      ok = sqlite3_column_int64(c.get(), 0) - data_in == int64_t(idx->live_count()) - graph_in;
     }
   } catch (const veclite::Error&) {
     ok = false;  // corrupt graph: rebuild from the data, which is the source of truth
   }
+  vt->gen = gen;
   if (ok) {
     vt->index = std::move(idx);
+    vt->applied = 0;  // replay this transaction's pending row ids
   } else {
     build_from_data(vt);
+    // A rebuild reads the data table as it is now, pending changes included.
+    vt->applied = vt->pending.size();
+    ++vt->apply_epoch;
   }
-  vt->gen = gen;
-  vt->applied = 0;
 }
 
 void apply_pending(VTab* vt) {
@@ -1216,7 +1235,11 @@ int xUpdate(sqlite3_vtab* p, int argc, sqlite3_value** argv, sqlite3_int64* out_
 
 // ------------------------------------------------------------------ transactions
 
-int xBegin(sqlite3_vtab*) { return SQLITE_OK; }
+int xBegin(sqlite3_vtab* p) {
+  VTab* vt = static_cast<VTab*>(p);
+  vt->txn_epoch = vt->apply_epoch;
+  return SQLITE_OK;
+}
 
 int xSync(sqlite3_vtab* p) {
   VTab* vt = static_cast<VTab*>(p);
@@ -1238,7 +1261,7 @@ int xRollback(sqlite3_vtab* p) {
   VTab* vt = static_cast<VTab*>(p);
   // If the index absorbed changes from this transaction, drop it; it will
   // be reloaded from the (rolled back) shadow tables.
-  if (vt->applied > 0 || vt->full_rewrite) vt->unload();
+  if (vt->apply_epoch != vt->txn_epoch || vt->applied > 0 || vt->full_rewrite) vt->unload();
   vt->pending.clear();
   vt->applied = 0;
   vt->marks.clear();
