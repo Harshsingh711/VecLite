@@ -399,6 +399,38 @@ TEST(in_filter_applies_k_to_union) {
   CHECK(db.query("SELECT rowid FROM t WHERE embedding MATCH '[0,0]' AND k = 5 AND cat IN ('zz')").empty());
 }
 
+TEST(filter_cache_never_serves_stale_results) {
+  const std::string path = "test_filter_cache.db";
+  std::remove(path.c_str());
+  {
+    Db a(path), b(path);
+    a.exec("CREATE VIRTUAL TABLE t USING veclite(embedding float[2], cat text)");
+    a.exec(
+        "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 3000) "
+        "INSERT INTO t(rowid, embedding, cat) SELECT i, '[' || i || ',0]', 'x' FROM c");
+    const std::string q = "SELECT group_concat(rowid) FROM (SELECT rowid FROM t WHERE embedding MATCH '[0,0]' AND k = 3 AND cat = 'y')";
+    CHECK(a.scalar(q) == "NULL");  // group_concat of no rows
+    CHECK(a.scalar(q) == "NULL");  // cached empty allow-list
+    // Metadata-only update on the same connection (no graph change).
+    a.exec("UPDATE t SET cat = 'y' WHERE rowid IN (5, 6)");
+    CHECK(a.scalar(q) == "5,6");
+    // Another connection changes metadata: data_version invalidates the cache.
+    CHECK(b.scalar(q) == "5,6");
+    a.exec("UPDATE t SET cat = 'y' WHERE rowid = 2");
+    CHECK(b.scalar(q) == "2,5,6");
+    // Rolled-back changes disappear from the cache too.
+    a.exec("BEGIN");
+    a.exec("UPDATE t SET cat = 'y' WHERE rowid = 1");
+    CHECK(a.scalar(q) == "1,2,5");
+    a.exec("ROLLBACK");
+    CHECK(a.scalar(q) == "2,5,6");
+    // New rows that match.
+    a.exec("INSERT INTO t(rowid, embedding, cat) VALUES (9000, '[0,0]', 'y')");
+    CHECK(a.scalar(q) == "9000,2,5");
+  }
+  std::remove(path.c_str());
+}
+
 TEST(info_accepts_schema_qualified_name) {
   Db db;
   db.exec("ATTACH ':memory:' AS aux");

@@ -1,6 +1,8 @@
 #include "veclite/store.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace veclite {
 
@@ -62,7 +64,15 @@ void VectorStore::train(const float* sample, size_t n, int threads, uint64_t see
   old.swap(f32_);
   quantized_ = true;
   codes_.assign(n_ * code_size(), 0);
-  for (size_t i = 0; i < n_; ++i) set(NodeId(i), old.data() + i * dim_);
+  // Encode existing vectors in parallel (slots are independent).
+  const size_t nt = std::max<size_t>(1, std::min<size_t>(size_t(std::max(threads, 1)), n_ / 1024 + 1));
+  std::vector<std::thread> pool;
+  for (size_t t = 0; t < nt; ++t) {
+    pool.emplace_back([&, t] {
+      for (size_t i = t; i < n_; i += nt) set(NodeId(i), old.data() + i * dim_);
+    });
+  }
+  for (auto& th : pool) th.join();
 }
 
 std::string VectorStore::serialize_quantizer() const {

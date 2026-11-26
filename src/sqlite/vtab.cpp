@@ -63,7 +63,7 @@ struct Options {
   uint32_t ef_search = 64;
   size_t pq_m = 0;
   size_t train_size = 10000;
-  uint32_t rerank = 4;
+  uint32_t rerank = 0;  // 0 = default: 4 for sq8, 16 for pq
   int threads = 0;
   std::vector<std::string> user_cols;  // names of user columns in order
   std::vector<MetaCol> meta;           // metadata columns in order
@@ -248,6 +248,7 @@ bool parse_options(int argc, const char* const* argv, const std::string& table, 
     err = "a vector column is required, e.g. embedding float[384]";
     return false;
   }
+  if (o.rerank == 0) o.rerank = o.quant == Quant::PQ ? 16 : 4;
   if (o.quant == Quant::PQ) {
     if (o.pq_m == 0) o.pq_m = default_pq_m(o.dim);
     if (o.dim % o.pq_m != 0) {
@@ -295,8 +296,19 @@ struct VTab : sqlite3_vtab {
   };
   std::map<int, Mark> marks;
 
-  Stmt st_gen, st_get_vec, st_insert_mode[3], st_delete;
+  Stmt st_gen, st_get_vec, st_insert_mode[3], st_delete, st_data_version;
   std::map<std::string, std::unique_ptr<Stmt>> filter_stmts;
+
+  // Filter cache (see run_knn). Versions change on any event that could
+  // change a cached allow-list.
+  struct CachedFilter {
+    std::string key;
+    uint64_t version;
+    std::shared_ptr<const Bitset> bits;
+  };
+  std::vector<CachedFilter> filter_cache;
+  uint64_t write_seq = 0;      // bumped by every write and rollback on this connection
+  uint64_t index_version = 0;  // bumped whenever node ids may change
 
   std::string shadow(const char* suffix) const {
     return quote_id(schema) + "." + quote_id(name + "_" + suffix);
@@ -307,11 +319,15 @@ struct VTab : sqlite3_vtab {
     st_get_vec.finalize();
     for (Stmt& s : st_insert_mode) s.finalize();
     st_delete.finalize();
+    st_data_version.finalize();
     filter_stmts.clear();
+    filter_cache.clear();
   }
 
   void unload() {
     index.reset();
+    ++index_version;
+    filter_cache.clear();
     gen = -1;
     applied = 0;
     full_rewrite = false;
@@ -456,6 +472,7 @@ void build_from_data(VTab* vt) {
   idx->mark_all_dirty();
   vt->index = std::move(idx);
   vt->full_rewrite = true;
+  ++vt->index_version;
 }
 
 // Loads the persisted graph. Falls back to a rebuild if the graph does not
@@ -587,6 +604,7 @@ void apply_pending(VTab* vt) {
     }
   }
   idx.add_batch(vecs.data(), rids.data(), rids.size());
+  ++vt->index_version;
   vt->applied = vt->pending.size();
   ++vt->apply_epoch;
 
@@ -921,6 +939,35 @@ std::string select_row_sql(const VTab* vt) {
   return s;
 }
 
+// Appends a type-tagged encoding of v to a cache key.
+void append_value_key(std::string& out, sqlite3_value* v) {
+  const int t = sqlite3_value_type(v);
+  out += char('0' + t);
+  if (t == SQLITE_INTEGER) {
+    const sqlite3_int64 i = sqlite3_value_int64(v);
+    out.append(reinterpret_cast<const char*>(&i), sizeof(i));
+  } else if (t == SQLITE_FLOAT) {
+    const double d = sqlite3_value_double(v);
+    out.append(reinterpret_cast<const char*>(&d), sizeof(d));
+  } else if (t == SQLITE_TEXT || t == SQLITE_BLOB) {
+    const void* p = t == SQLITE_TEXT ? static_cast<const void*>(sqlite3_value_text(v)) : sqlite3_value_blob(v);
+    const int n = sqlite3_value_bytes(v);
+    out += std::to_string(n) + ':';
+    if (p) out.append(static_cast<const char*>(p), size_t(n));
+  }
+  out += '\x1e';
+}
+
+// Everything that can change a filter's result: other connections' commits
+// (PRAGMA data_version), this connection's writes, and index changes.
+uint64_t filter_version(VTab* vt) {
+  prepare(vt, vt->st_data_version, "PRAGMA " + quote_id(vt->schema) + ".data_version");
+  ResetGuard g{vt->st_data_version};
+  int64_t dv = 0;
+  if (sqlite3_step(vt->st_data_version.get()) == SQLITE_ROW) dv = sqlite3_column_int64(vt->st_data_version.get(), 0);
+  return uint64_t(dv) * 0x9e3779b97f4a7c15ULL ^ (vt->write_seq << 32) ^ vt->index_version;
+}
+
 const char* filter_sql_op(char op) {
   switch (op) {
     case '=': return " = ?";
@@ -1003,7 +1050,7 @@ void run_knn(Cursor* c, const char* idx, int argc, sqlite3_value** argv) {
   if (index.live_count() == 0) return;
 
   // Metadata filters become an allow-list of graph nodes.
-  std::unique_ptr<Bitset> allow;
+  std::shared_ptr<const Bitset> allow;
   if (!filters.empty()) {
     std::string key, sql = "SELECT id FROM " + vt->shadow("data") + " WHERE ";
     for (size_t i = 0; i < filters.size(); ++i) {
@@ -1021,23 +1068,42 @@ void run_knn(Cursor* c, const char* idx, int argc, sqlite3_value** argv) {
         key += std::to_string(f.meta) + f.op;
       }
     }
-    // Bound the statement cache (IN lists of many lengths create many keys).
-    if (vt->filter_stmts.size() >= 64 && !vt->filter_stmts.count(key)) vt->filter_stmts.clear();
-    auto& st = vt->filter_stmts[key];
-    if (!st) {
-      st = std::make_unique<Stmt>();
-      check(vt, st->prepare(vt->db, sql), "prepare filter");
-    }
-    ResetGuard g{*st};
-    int b = 1;
+    // Filter cache: the allow-list for a predicate + values is reused until
+    // anything that could change it happens (a write or rollback on this
+    // connection, an index reload/apply, or a commit by another connection).
+    std::string ckey = key + '\x1f';
     for (const Filter& f : filters)
-      for (sqlite3_value* x : f.vals) sqlite3_bind_value(st->get(), b++, x);
-    allow = std::make_unique<Bitset>(index.size());
-    int rc;
-    NodeId node;
-    while ((rc = sqlite3_step(st->get())) == SQLITE_ROW)
-      if (index.find(sqlite3_column_int64(st->get(), 0), node)) allow->set(node);
-    check(vt, rc, "filter");
+      for (sqlite3_value* x : f.vals) append_value_key(ckey, x);
+    const uint64_t version = filter_version(vt);
+    for (auto it = vt->filter_cache.begin(); it != vt->filter_cache.end(); ++it) {
+      if (it->key == ckey && it->version == version && it->bits->size() == index.size()) {
+        allow = it->bits;
+        std::rotate(vt->filter_cache.begin(), it, it + 1);  // move to front (LRU)
+        break;
+      }
+    }
+    if (!allow) {
+      // Bound the statement cache (IN lists of many lengths create many keys).
+      if (vt->filter_stmts.size() >= 64 && !vt->filter_stmts.count(key)) vt->filter_stmts.clear();
+      auto& st = vt->filter_stmts[key];
+      if (!st) {
+        st = std::make_unique<Stmt>();
+        check(vt, st->prepare(vt->db, sql), "prepare filter");
+      }
+      ResetGuard g{*st};
+      int b = 1;
+      for (const Filter& f : filters)
+        for (sqlite3_value* x : f.vals) sqlite3_bind_value(st->get(), b++, x);
+      auto bits = std::make_shared<Bitset>(index.size());
+      int rc;
+      NodeId node;
+      while ((rc = sqlite3_step(st->get())) == SQLITE_ROW)
+        if (index.find(sqlite3_column_int64(st->get(), 0), node)) bits->set(node);
+      check(vt, rc, "filter");
+      allow = bits;
+      vt->filter_cache.insert(vt->filter_cache.begin(), {ckey, version, bits});
+      if (vt->filter_cache.size() > 16) vt->filter_cache.pop_back();
+    }
     if (allow->count() == 0) return;
   }
 
@@ -1239,6 +1305,7 @@ void run_command(VTab* vt, sqlite3_value* cmd) {
 
 int xUpdate(sqlite3_vtab* p, int argc, sqlite3_value** argv, sqlite3_int64* out_rowid) {
   VTab* vt = static_cast<VTab*>(p);
+  ++vt->write_seq;
   return guarded(p, [&]() -> int {
     // DELETE
     if (argc == 1) {
@@ -1370,6 +1437,7 @@ int xCommit(sqlite3_vtab*) { return SQLITE_OK; }
 
 int xRollback(sqlite3_vtab* p) {
   VTab* vt = static_cast<VTab*>(p);
+  ++vt->write_seq;
   // If the index absorbed changes from this transaction, drop it; it will
   // be reloaded from the (rolled back) shadow tables.
   if (vt->apply_epoch != vt->txn_epoch || vt->applied > 0 || vt->full_rewrite) vt->unload();
@@ -1393,6 +1461,7 @@ int xRelease(sqlite3_vtab* p, int i) {
 
 int xRollbackTo(sqlite3_vtab* p, int i) {
   VTab* vt = static_cast<VTab*>(p);
+  ++vt->write_seq;
   auto it = vt->marks.find(i);
   if (it == vt->marks.end()) {
     vt->unload();  // unknown savepoint: be conservative

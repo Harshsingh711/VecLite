@@ -197,9 +197,10 @@ void Hnsw::add_batch(const float* vecs, const RowId* rids, size_t n) {
     const int lvl = random_level();
     levels_[id] = int8_t(lvl);
     if (lvl > 0) upper_[id].assign(size_t(lvl) * (M_ + 1), 0);
-    store_.set(id, vecs + i * dim_);
     dirty_[id] = 1;
   }
+  // Encoding is the expensive part for PQ (256 centroids per sub-space).
+  parallel_for(0, n, thread_count(n), [&](size_t i) { store_.set(NodeId(base + i), vecs + i * dim_); });
 
   size_t start = 0;
   if (entry_ < 0) {
