@@ -1,6 +1,6 @@
 # VecLite RAG demo - results
 
-Generated 2026-11-25 22:47 by `examples/rag/eval.py`. Everything (passages, FTS5 index, VecLite HNSW index, questions) lives in one SQLite file.
+Generated 2026-11-26 04:02 by `examples/rag/eval.py`. Everything (passages, FTS5 index, VecLite HNSW index, questions) lives in one SQLite file.
 
 ## Setup
 
@@ -20,11 +20,11 @@ Generated 2026-11-25 22:47 by `examples/rag/eval.py`. Everything (passages, FTS5
 
 | Method | Recall@1 | Recall@5 | Recall@10 | MRR@10 | mean ms | p50 ms | p95 ms |
 |---|---|---|---|---|---|---|---|
-| Vector (VecLite HNSW) | 0.485 | 0.723 | 0.788 | 0.586 | 0.46 | 0.36 | 0.66 |
-| BM25 (FTS5) | 0.685 | 0.861 | 0.902 | 0.761 | 18.39 | 12.89 | 48.39 |
-| Hybrid (RRF) | 0.603 | 0.850 | 0.908 | 0.710 | 19.07 | 13.46 | 49.83 |
+| Vector (VecLite HNSW) | 0.485 | 0.723 | 0.788 | 0.586 | 0.43 | 0.40 | 0.67 |
+| BM25 (FTS5) | 0.685 | 0.861 | 0.902 | 0.761 | 17.58 | 14.01 | 45.32 |
+| Hybrid (RRF) | 0.603 | 0.850 | 0.908 | 0.710 | 18.08 | 14.42 | 45.77 |
 
-Latency is search only, single-threaded, warm cache; query embedding is separate: 3.4 ms p50 / 4.5 ms p95 per single query (batched: 578 queries/s). Hybrid latency includes both searches at depth 50 plus fusion.
+Latency is search only, single-threaded, warm cache; query embedding is separate: 3.9 ms p50 / 6.2 ms p95 per single query (batched: 564 queries/s). Hybrid latency includes both searches at depth 50 plus fusion.
 
 ## Approximate vs exact vector search (1,000 random questions)
 
@@ -32,17 +32,23 @@ Latency is search only, single-threaded, warm cache; query embedding is separate
 
 | ef | ann recall@10 | Recall@1 | Recall@10 | MRR@10 | p50 ms | p95 ms |
 |---|---|---|---|---|---|---|
-| exact (0) | 1.0000 | 0.469 | 0.797 | 0.578 | 8.47 | 11.00 |
-| 10 | 0.8029 | 0.418 | 0.702 | 0.516 | 0.09 | 0.15 |
+| exact (0) | 1.0000 | 0.469 | 0.797 | 0.578 | 7.72 | 10.23 |
+| 10 | 0.8029 | 0.418 | 0.702 | 0.516 | 0.07 | 0.13 |
 | 16 | 0.8710 | 0.437 | 0.733 | 0.538 | 0.09 | 0.15 |
-| 32 | 0.9379 | 0.456 | 0.767 | 0.561 | 0.14 | 0.23 |
-| 64 | 0.9704 | 0.460 | 0.781 | 0.568 | 0.21 | 0.34 |
-| 128 | 0.9880 | 0.464 | 0.791 | 0.573 | 0.43 | 0.66 |
-| 256 | 0.9956 | 0.468 | 0.796 | 0.577 | 0.77 | 1.08 |
+| 32 | 0.9379 | 0.456 | 0.767 | 0.561 | 0.15 | 0.28 |
+| 64 | 0.9704 | 0.460 | 0.781 | 0.568 | 0.24 | 0.42 |
+| 128 | 0.9880 | 0.464 | 0.791 | 0.573 | 0.38 | 0.70 |
+| 256 | 0.9956 | 0.468 | 0.796 | 0.577 | 0.74 | 1.30 |
 
 ## Answer quality
 
-Not run: `ANTHROPIC_API_KEY` was not set in the environment. Set it and rerun `python eval.py --answer-sample 200` to add exact match / token F1 against the SQuAD gold answers.
+`claude-haiku-5-5`, hybrid top-5 passages, short extractive answers, 200 random questions (0 API errors).
+
+| Exact match | Token F1 | Gold paragraph retrieved | EM when retrieved | F1 when retrieved | p50 s |
+|---|---|---|---|---|---|
+| 0.635 | 0.781 | 0.905 | 0.691 | 0.852 | 0.58 |
+
+Tokens: 313,056 input, 13,174 output.
 
 ## Ingest timing
 
@@ -52,13 +58,13 @@ Not run: `ANTHROPIC_API_KEY` was not set in the environment. Set it and rerun `p
 | FTS5 index build | 8.6 s |
 | Embed 102,067 passages (CPU, shared) | 55.8 min (30.5 passages/s) |
 | VecLite index build (102,067 x 384-d, one transaction) | 20.5 s (row insert 3.8 s, graph build at COMMIT 16.7 s) |
-| Retrieval eval run (10,570 questions x 3 methods) | 6.7 min |
+| Retrieval eval run (10,570 questions x 3 methods) | 6.4 min |
 
 ## Commands
 
 ```powershell
 python ingest.py --distractors 100000
-python eval.py 
+python eval.py --answer-sample 200
 ```
 
 ## Notes

@@ -37,7 +37,8 @@ Full tables, charts and methodology: [docs/benchmarks/RESULTS.md](docs/benchmark
   picks graph search or brute force over the allowed rows per query.
 - **SQ8 builds 2.7x faster** (46 s vs 122 s for 1M vectors on 16 threads) at the same recall.
 - **RAG demo:** on 102K Wikipedia + SQuAD passages, hybrid vector + BM25 search finds the gold passage in
-  the top 10 for 90.8% of 10,570 questions. VecLite returns 97% of the exact top-10 in 0.21 ms vs 8.5 ms
+  the top 10 for 90.8% of 10,570 questions, and Claude Haiku answering from the top 5 scores 0.78 F1
+  (0.64 exact match) on 200 of them. VecLite returns 97% of the exact top-10 in 0.21 ms vs 8.5 ms
   for exact search. See [examples/rag](examples/rag/RESULTS.md).
 
 Hardware: AMD Ryzen 7 5800H (8C/16T), 16 GB, Windows 11, clang 23, AVX2.

@@ -137,5 +137,6 @@ distractors), all 10,570 SQuAD v1.1 dev questions, `all-MiniLM-L6-v2` embeddings
 - Cold start: the first KNN query on a new connection loads the HNSW graph from the shadow
   tables, which took 0.5-3 s for 102k nodes on this machine (later queries are sub-millisecond).
   Every `search.py` / `ask.py` invocation pays it once; `eval.py` warms up before timing.
-- Answer quality (EM / F1 with Claude) was not measured in this run because `ANTHROPIC_API_KEY`
-  was not set; `python eval.py --answer-sample 200` adds it.
+- Answer quality: Claude Haiku 5.5 answering from the hybrid top-5 passages scores **0.635 exact
+  match / 0.781 token F1** on 200 random SQuAD questions (0.691 / 0.852 when the gold paragraph was
+  retrieved, which happened 90.5% of the time). p50 answer latency 0.58 s.
