@@ -125,12 +125,18 @@ void fn_info(sqlite3_context* ctx, int, sqlite3_value** argv) {
     return;
   }
   sqlite3* db = sqlite3_context_db_handle(ctx);
-  const std::string name = t;
+  // Accept 'table' or 'schema.table'.
+  std::string name = t, prefix;
+  const size_t dot = name.find('.');
+  if (dot != std::string::npos) {
+    prefix = quote_id(name.substr(0, dot)) + ".";
+    name = name.substr(dot + 1);
+  }
   std::string out = "{";
   bool first = true;
   {
     Stmt s;
-    if (s.prepare(db, "SELECT k, v FROM " + quote_id(name + "_meta") + " WHERE k <> 'quantizer' ORDER BY k") !=
+    if (s.prepare(db, "SELECT k, v FROM " + prefix + quote_id(name + "_meta") + " WHERE k <> 'quantizer' ORDER BY k") !=
         SQLITE_OK) {
       sqlite3_result_error(ctx, "veclite: not a veclite table", -1);
       return;
@@ -150,7 +156,7 @@ void fn_info(sqlite3_context* ctx, int, sqlite3_value** argv) {
   }
   {
     Stmt s;
-    if (s.prepare(db, "SELECT count(*) FROM " + quote_id(name + "_data")) == SQLITE_OK &&
+    if (s.prepare(db, "SELECT count(*) FROM " + prefix + quote_id(name + "_data")) == SQLITE_OK &&
         sqlite3_step(s.get()) == SQLITE_ROW) {
       out += first ? "" : ",";
       out += "\"rows\":" + std::to_string(sqlite3_column_int64(s.get(), 0));

@@ -1,0 +1,7 @@
+# Prebuilt extension copied in by scripts/build_python.py
+veclite/veclite.dll
+veclite/veclite.so
+veclite/veclite.dylib
+*.egg-info/
+build/
+dist/

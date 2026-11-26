@@ -355,6 +355,59 @@ TEST(bulk_insert_builds_graph_once) {
                   "AND distance < 0.001)") == "50");
 }
 
+// Regressions for bugs found by the Python suite.
+TEST(last_insert_rowid_survives_commit) {
+  Db db;
+  db.exec("CREATE VIRTUAL TABLE t USING veclite(embedding float[2])");
+  db.exec("INSERT INTO t(embedding) VALUES ('[1,1]')");
+  CHECK(db.scalar("SELECT last_insert_rowid()") == "1");
+  db.exec("INSERT INTO t(rowid, embedding) VALUES (10, '[1,1]')");
+  CHECK(db.scalar("SELECT last_insert_rowid()") == "10");
+}
+
+TEST(insert_or_replace_and_ignore) {
+  Db db;
+  db.exec("CREATE VIRTUAL TABLE t USING veclite(embedding float[2], tag text)");
+  db.exec("INSERT INTO t(rowid, embedding, tag) VALUES (1, '[1,0]', 'a'), (2, '[5,5]', 'b')");
+  db.exec("INSERT OR REPLACE INTO t(rowid, embedding, tag) VALUES (1, '[0,1]', 'r')");
+  CHECK(db.scalar("SELECT tag FROM t WHERE rowid = 1") == "r");
+  CHECK(db.scalar("SELECT rowid FROM t WHERE embedding MATCH '[0,1]' AND k = 1 AND ef = 0") == "1");
+  CHECK(db.scalar("SELECT distance FROM t WHERE embedding MATCH '[0,1]' AND k = 1") == "0.0");
+  db.exec("INSERT OR IGNORE INTO t(rowid, embedding, tag) VALUES (1, '[9,9]', 'ignored')");
+  CHECK(db.scalar("SELECT tag FROM t WHERE rowid = 1") == "r");
+  CHECK(db.try_exec("INSERT INTO t(rowid, embedding) VALUES (1, '[9,9]')") != "");
+  db.exec("UPDATE OR REPLACE t SET rowid = 2 WHERE rowid = 1");
+  CHECK(db.scalar("SELECT count(*) FROM t") == "1");
+  CHECK(db.scalar("SELECT rowid FROM t WHERE embedding MATCH '[5,5]' AND k = 1") == "2");
+  CHECK(db.scalar("SELECT json_extract(veclite_info('t'), '$.node_count') - "
+                  "json_extract(veclite_info('t'), '$.deleted')") == "1");
+}
+
+TEST(in_filter_applies_k_to_union) {
+  Db db;
+  db.exec("CREATE VIRTUAL TABLE t USING veclite(embedding float[2], cat text)");
+  db.exec(
+      "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 300) "
+      "INSERT INTO t(rowid, embedding, cat) SELECT i, '[' || i || ',0]', char(97 + i % 3) FROM c");
+  auto rows = db.query("SELECT rowid, cat FROM t WHERE embedding MATCH '[0,0]' AND k = 5 AND cat IN ('a','b')");
+  CHECK(rows.size() == 5);
+  for (auto& r : rows) CHECK(r[1] == "a" || r[1] == "b");
+  // cat = char(97 + i % 3): rows 1, 3, 4, 6, 7 are 'b'/'a' and nearest to [0,0].
+  CHECK(rows.size() == 5 && rows[0][0] == "1" && rows[1][0] == "3" && rows[4][0] == "7");
+  rows = db.query("SELECT rowid FROM t WHERE embedding MATCH '[0,0]' AND cat IN ('a','b') ORDER BY distance LIMIT 4");
+  CHECK(rows.size() == 4);
+  CHECK(db.query("SELECT rowid FROM t WHERE embedding MATCH '[0,0]' AND k = 5 AND cat IN ('zz')").empty());
+}
+
+TEST(info_accepts_schema_qualified_name) {
+  Db db;
+  db.exec("ATTACH ':memory:' AS aux");
+  db.exec("CREATE VIRTUAL TABLE aux.docs USING veclite(embedding float[2])");
+  db.exec("INSERT INTO aux.docs(embedding) VALUES ('[1,2]')");
+  CHECK(db.scalar("SELECT json_extract(veclite_info('aux.docs'), '$.rows')") == "1");
+  CHECK(db.scalar("SELECT rowid FROM aux.docs WHERE embedding MATCH '[1,2]' AND k = 1") == "1");
+}
+
 TEST(rebuild_command) {
   Db db;
   db.exec("CREATE VIRTUAL TABLE v USING veclite(embedding float[4])");

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=70.1", "wheel"]
+# In-tree backend: plain setuptools, but the wheel is tagged for the current
+# platform (py3-none-<plat>) because it bundles a prebuilt shared library.
+build-backend = "_veclite_build"
+backend-path = ["python"]
+
+[project]
+name = "veclite"
+version = "0.1.0"
+description = "Approximate nearest-neighbor vector search for SQLite (HNSW + SQ8/PQ quantization)"
+readme = { text = "VecLite: a SQLite extension for approximate nearest-neighbor vector search. See docs/sql-api.md.", content-type = "text/plain" }
+requires-python = ">=3.9"
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Database",
+  "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+numpy = ["numpy"]
+langchain = ["langchain-core>=0.3", "numpy"]
+test = ["pytest", "numpy", "langchain-core>=0.3"]
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+packages = ["veclite"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+veclite = ["py.typed", "veclite.dll", "veclite.so", "veclite.dylib"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+pythonpath = ["python", "tests/python"]
+markers = [
+  "slow: long-running tests (bulk loads, crash loops)",
+]

@@ -295,7 +295,7 @@ struct VTab : sqlite3_vtab {
   };
   std::map<int, Mark> marks;
 
-  Stmt st_gen, st_get_vec, st_insert, st_delete, st_update;
+  Stmt st_gen, st_get_vec, st_insert_mode[3], st_delete;
   std::map<std::string, std::unique_ptr<Stmt>> filter_stmts;
 
   std::string shadow(const char* suffix) const {
@@ -305,9 +305,8 @@ struct VTab : sqlite3_vtab {
   void reset_statements() {
     st_gen.finalize();
     st_get_vec.finalize();
-    st_insert.finalize();
+    for (Stmt& s : st_insert_mode) s.finalize();
     st_delete.finalize();
-    st_update.finalize();
     filter_stmts.clear();
   }
 
@@ -736,6 +735,7 @@ int connect_impl(sqlite3* db, int argc, const char* const* argv, sqlite3_vtab** 
     return rc;
   }
   sqlite3_vtab_config(db, SQLITE_VTAB_INNOCUOUS);
+  sqlite3_vtab_config(db, SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
   *out = vt.release();
   return SQLITE_OK;
 }
@@ -802,7 +802,15 @@ int xBestIndex(sqlite3_vtab* p, sqlite3_index_info* info) {
     } else if (c.iColumn >= 0 && c.iColumn < vt->n_user && !is_vec) {
       char op = 0;
       switch (c.op) {
-        case SQLITE_INDEX_CONSTRAINT_EQ: op = '='; break;
+        case SQLITE_INDEX_CONSTRAINT_EQ:
+          op = '=';
+          // `col IN (...)`: ask SQLite for the whole list in one xFilter call
+          // (3.38+), so k/LIMIT apply to the union instead of per value.
+          if (sqlite3_libversion_number() >= 3038000 && sqlite3_vtab_in(info, i, -1)) {
+            sqlite3_vtab_in(info, i, 1);
+            op = 'I';
+          }
+          break;
         case SQLITE_INDEX_CONSTRAINT_GT: op = '>'; break;
         case SQLITE_INDEX_CONSTRAINT_GE: op = 'g'; break;
         case SQLITE_INDEX_CONSTRAINT_LT: op = '<'; break;
@@ -910,7 +918,17 @@ void run_knn(Cursor* c, const char* idx, int argc, sqlite3_value** argv) {
   VTab* vt = c->vt;
   sqlite3_value* qv = nullptr;
   int64_t k = -1, limit = -1, offset = 0, ef = vt->opt.ef_search;
-  std::vector<std::pair<std::pair<int, char>, sqlite3_value*>> filters;
+  struct ValueFree {
+    void operator()(sqlite3_value* v) const { sqlite3_value_free(v); }
+  };
+  struct Filter {
+    int meta;
+    char op;
+    std::vector<sqlite3_value*> vals;
+    // SQLite reuses one object while iterating an IN list, so IN values are copied.
+    std::vector<std::unique_ptr<sqlite3_value, ValueFree>> owned;
+  };
+  std::vector<Filter> filters;
   int a = 0;
   for (const char* s = idx; *s && a < argc;) {
     const char t = *s++;
@@ -923,7 +941,19 @@ void run_knn(Cursor* c, const char* idx, int argc, sqlite3_value** argv) {
       case 'E': ef = sqlite3_value_int64(v); break;
       case 'F': {
         const int meta = (s[0] - '0') * 100 + (s[1] - '0') * 10 + (s[2] - '0');
-        filters.push_back({{meta, s[3]}, v});
+        Filter f{meta, s[3], {}, {}};
+        if (f.op == 'I') {
+          sqlite3_value* x = nullptr;
+          for (int rc = sqlite3_vtab_in_first(v, &x); rc == SQLITE_OK && x; rc = sqlite3_vtab_in_next(v, &x)) {
+            sqlite3_value* copy = sqlite3_value_dup(x);
+            if (!copy) throw std::bad_alloc();
+            f.owned.emplace_back(copy);
+            f.vals.push_back(copy);
+          }
+        } else {
+          f.vals.push_back(v);
+        }
+        filters.push_back(std::move(f));
         s += 4;
         break;
       }
@@ -956,17 +986,31 @@ void run_knn(Cursor* c, const char* idx, int argc, sqlite3_value** argv) {
   if (!filters.empty()) {
     std::string key, sql = "SELECT id FROM " + vt->shadow("data") + " WHERE ";
     for (size_t i = 0; i < filters.size(); ++i) {
+      const Filter& f = filters[i];
+      if (f.vals.empty()) return;  // `IN ()` matches nothing
       if (i) sql += " AND ";
-      sql += quote_id(vt->opt.meta[size_t(filters[i].first.first)].name) + filter_sql_op(filters[i].first.second);
-      key += std::to_string(filters[i].first.first) + filters[i].first.second;
+      sql += quote_id(vt->opt.meta[size_t(f.meta)].name);
+      if (f.op == 'I') {
+        sql += " IN (";
+        for (size_t j = 0; j < f.vals.size(); ++j) sql += j ? ",?" : "?";
+        sql += ")";
+        key += std::to_string(f.meta) + "I" + std::to_string(f.vals.size()) + ";";
+      } else {
+        sql += filter_sql_op(f.op);
+        key += std::to_string(f.meta) + f.op;
+      }
     }
+    // Bound the statement cache (IN lists of many lengths create many keys).
+    if (vt->filter_stmts.size() >= 64 && !vt->filter_stmts.count(key)) vt->filter_stmts.clear();
     auto& st = vt->filter_stmts[key];
     if (!st) {
       st = std::make_unique<Stmt>();
       check(vt, st->prepare(vt->db, sql), "prepare filter");
     }
     ResetGuard g{*st};
-    for (size_t i = 0; i < filters.size(); ++i) sqlite3_bind_value(st->get(), int(i + 1), filters[i].second);
+    int b = 1;
+    for (const Filter& f : filters)
+      for (sqlite3_value* x : f.vals) sqlite3_bind_value(st->get(), b++, x);
     allow = std::make_unique<Bitset>(index.size());
     int rc;
     NodeId node;
@@ -1185,21 +1229,32 @@ int xUpdate(sqlite3_vtab* p, int argc, sqlite3_value** argv, sqlite3_int64* out_
         cols_sql += ", " + quote_id(m.name);
         vals += ", ?";
       }
-      prepare(vt, vt->st_insert, "INSERT INTO " + vt->shadow("data") + "(" + cols_sql + ") VALUES (" + vals + ")");
-      ResetGuard g{vt->st_insert};
-      if (sqlite3_value_type(argv[1]) == SQLITE_NULL)
-        sqlite3_bind_null(vt->st_insert.get(), 1);
+      // Honor INSERT OR REPLACE / OR IGNORE (SQLITE_VTAB_CONSTRAINT_SUPPORT).
+      const int mode = sqlite3_vtab_on_conflict(vt->db);
+      const int slot = mode == SQLITE_REPLACE ? 1 : mode == SQLITE_IGNORE ? 2 : 0;
+      static const char* kVerb[] = {"INSERT", "INSERT OR REPLACE", "INSERT OR IGNORE"};
+      Stmt& ins = vt->st_insert_mode[slot];
+      prepare(vt, ins, std::string(kVerb[slot]) + " INTO " + vt->shadow("data") + "(" + cols_sql + ") VALUES (" +
+                           vals + ")");
+      ResetGuard g{ins};
+      const bool has_rowid = sqlite3_value_type(argv[1]) != SQLITE_NULL;
+      if (has_rowid)
+        sqlite3_bind_int64(ins.get(), 1, sqlite3_value_int64(argv[1]));
       else
-        sqlite3_bind_int64(vt->st_insert.get(), 1, sqlite3_value_int64(argv[1]));
-      sqlite3_bind_blob(vt->st_insert.get(), 2, v.data(), int(v.size() * sizeof(float)), SQLITE_TRANSIENT);
+        sqlite3_bind_null(ins.get(), 1);
+      sqlite3_bind_blob(ins.get(), 2, v.data(), int(v.size() * sizeof(float)), SQLITE_TRANSIENT);
       for (int i = 0; i < vt->n_user; ++i) {
         const int m = vt->opt.user_to_meta[size_t(i)];
-        if (m >= 0) sqlite3_bind_value(vt->st_insert.get(), 3 + m, cols[i]);
+        if (m >= 0) sqlite3_bind_value(ins.get(), 3 + m, cols[i]);
       }
-      check(vt, sqlite3_step(vt->st_insert.get()), "insert");
+      check(vt, sqlite3_step(ins.get()), "insert");
+      if (slot == 2 && sqlite3_changes(vt->db) == 0) {
+        if (has_rowid) *out_rowid = sqlite3_value_int64(argv[1]);
+        return SQLITE_OK;  // ignored: row already exists
+      }
       const RowId r = sqlite3_last_insert_rowid(vt->db);
       *out_rowid = r;
-      vt->pending.push_back(r);
+      vt->pending.push_back(r);  // a replaced row is re-indexed via the same id
       return SQLITE_OK;
     }
 
@@ -1217,14 +1272,17 @@ int xUpdate(sqlite3_vtab* p, int argc, sqlite3_value** argv, sqlite3_int64* out_
         metas.push_back(i);
       }
     }
+    const int mode = sqlite3_vtab_on_conflict(vt->db);
+    const char* verb = mode == SQLITE_REPLACE ? "UPDATE OR REPLACE " : mode == SQLITE_IGNORE ? "UPDATE OR IGNORE " : "UPDATE ";
     Stmt st;  // the SET list varies, so prepare per call
-    check(vt, st.prepare(vt->db, "UPDATE " + vt->shadow("data") + " SET " + set + " WHERE id = ?"), "update");
+    check(vt, st.prepare(vt->db, verb + vt->shadow("data") + " SET " + set + " WHERE id = ?"), "update");
     int b = 1;
     sqlite3_bind_int64(st.get(), b++, new_r);
     if (!vec_unchanged) sqlite3_bind_blob(st.get(), b++, v.data(), int(v.size() * sizeof(float)), SQLITE_TRANSIENT);
     for (int i : metas) sqlite3_bind_value(st.get(), b++, cols[i]);
     sqlite3_bind_int64(st.get(), b++, old_r);
     check(vt, sqlite3_step(st.get()), "update");
+    if (sqlite3_changes(vt->db) == 0) return SQLITE_OK;  // UPDATE OR IGNORE skipped it
     if (vec_changed || old_r != new_r) {
       vt->pending.push_back(old_r);
       vt->pending.push_back(new_r);
@@ -1245,8 +1303,11 @@ int xSync(sqlite3_vtab* p) {
   VTab* vt = static_cast<VTab*>(p);
   return guarded(p, [&] {
     if (!vt->pending.empty()) {
+      // Graph writes must not clobber the user's last_insert_rowid().
+      const sqlite3_int64 last = sqlite3_last_insert_rowid(vt->db);
       ensure_ready(vt);
       flush(vt);
+      sqlite3_set_last_insert_rowid(vt->db, last);
     }
     vt->pending.clear();
     vt->applied = 0;
