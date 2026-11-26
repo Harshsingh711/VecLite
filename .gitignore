@@ -1,0 +1,17 @@
+build*/
+.venv*/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+bench/results/raw/
+.pytest_cache/
+.vscode/
+python/veclite/*.dll
+python/veclite/*.so
+python/veclite/*.dylib
