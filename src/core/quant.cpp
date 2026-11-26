@@ -38,6 +38,7 @@ struct Reader {
   void floats(std::vector<float>& v, size_t count) {
     if (count > (n - off) / sizeof(float)) throw Error("veclite: corrupt quantizer blob");
     v.resize(count);
+    if (count == 0) return;  // v.data() may be null; memcpy(nullptr, ..., 0) is UB
     std::memcpy(v.data(), p + off, count * sizeof(float));
     off += count * sizeof(float);
   }
@@ -93,6 +94,7 @@ void SQ8::deserialize(const void* data, size_t n) {
   Reader r{static_cast<const uint8_t*>(data), n};
   if (r.u32() != kSq8Magic) throw Error("veclite: bad SQ8 blob");
   dim_ = r.u32();
+  if (dim_ == 0) throw Error("veclite: corrupt SQ8 parameters");
   r.floats(vmin_, dim_);
   r.floats(scale_, dim_);
   for (size_t j = 0; j < dim_; ++j)
@@ -248,9 +250,9 @@ void PQ::deserialize(const void* data, size_t n) {
   if (r.u32() != kPqMagic) throw Error("veclite: bad PQ blob");
   dim_ = r.u32();
   m_ = r.u32();
-  if (m_ == 0 || dim_ % m_ != 0) throw Error("veclite: bad PQ blob");
+  if (dim_ == 0 || m_ == 0 || dim_ % m_ != 0) throw Error("veclite: bad PQ blob");
   dsub_ = dim_ / m_;
-  r.floats(centroids_, m_ * kSub * dsub_);
+  r.floats(centroids_, size_t(m_) * kSub * dsub_);
   for (float f : centroids_)
     if (!std::isfinite(f)) throw Error("veclite: corrupt PQ codebook");
 }

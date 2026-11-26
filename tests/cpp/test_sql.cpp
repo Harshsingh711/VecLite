@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 

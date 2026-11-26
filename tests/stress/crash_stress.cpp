@@ -576,9 +576,9 @@ std::string self_path(const char* argv0) {
   const DWORD n = GetModuleFileNameA(nullptr, buf, DWORD(sizeof(buf)));
   if (n > 0 && n < sizeof(buf)) return std::string(buf, n);
 #elif defined(__linux__)
-  std::error_code ec;
-  const auto p = fs::read_symlink("/proc/self/exe", ec);
-  if (!ec) return p.string();
+  std::error_code link_ec;
+  const auto link = fs::read_symlink("/proc/self/exe", link_ec);
+  if (!link_ec) return link.string();
 #endif
   std::error_code ec;
   const auto p = fs::absolute(argv0, ec);
